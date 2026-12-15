@@ -1,25 +1,57 @@
 import asyncio
+import atexit
 import json
 import logging
 import random
 import time
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
+from opentelemetry import trace
+from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+from opentelemetry.metrics import Observation
 from pydantic import BaseModel, Field
+
+import genai_telemetry
+from genai_telemetry import chat_span, tool_span, workflow_span
+from otel_setup import configure_opentelemetry
+
+install_logging_bridge, shutdown_opentelemetry = configure_opentelemetry()
 
 logger = logging.getLogger("ai_assistant_demo")
 logging.basicConfig(level=logging.INFO)
+install_logging_bridge()
+atexit.register(shutdown_opentelemetry)
 
-app = FastAPI(title="AI Assistant Demo")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    yield
+    shutdown_opentelemetry()
+
+
+app = FastAPI(title="AI Assistant Demo", lifespan=lifespan)
+FastAPIInstrumentor.instrument_app(app, exclude_spans=["receive", "send"])
+
+PROVIDER_NAME = "demo-provider"
+MODEL_NAME = "demo-gpt-4o-mini"
+FEEDBACK_DESTINATION = "demo-warehouse"
 
 CONTEXT_LIMIT_TOKENS = 4096
 TOKEN_LIMIT_ERROR_THRESHOLD = 3800
 active_streams: dict[str, float] = {}
 feedback_queue: list[dict[str, Any]] = []
+
+genai_telemetry.meter.create_observable_gauge(
+    "assistant.feedback.queue.depth",
+    callbacks=[lambda _options: [Observation(len(feedback_queue))]],
+    unit="{record}",
+    description="Feedback records waiting for export.",
+)
 
 
 class ChatRequest(BaseModel):
@@ -55,6 +87,7 @@ def _context_usage(prompt: str, tool_results: list[dict[str, Any]]) -> tuple[int
     return used, min(1.0, used / CONTEXT_LIMIT_TOKENS)
 
 
+@tool_span
 async def run_tool(name: str, prompt: str) -> dict[str, Any]:
     started = time.perf_counter()
     await asyncio.sleep(random.uniform(0.02, 0.08))
@@ -70,6 +103,7 @@ async def run_tool(name: str, prompt: str) -> dict[str, Any]:
     return result
 
 
+@chat_span(PROVIDER_NAME, MODEL_NAME, _context_usage, CONTEXT_LIMIT_TOKENS)
 async def call_provider(prompt: str, tool_results: list[dict[str, Any]]) -> ProviderResult:
     context_tokens, usage = _context_usage(prompt, tool_results)
     await asyncio.sleep(random.uniform(0.05, 0.16))
@@ -90,6 +124,7 @@ async def call_provider(prompt: str, tool_results: list[dict[str, Any]]) -> Prov
     )
 
 
+@workflow_span("build_turn")
 async def build_turn(request: ChatRequest) -> dict[str, Any]:
     started = time.perf_counter()
     tool_results = []
@@ -107,8 +142,8 @@ async def build_turn(request: ChatRequest) -> dict[str, Any]:
         "session_id": request.session_id,
         "message_id": uuid.uuid4().hex,
         "answer": provider.text,
-        "provider": "demo-provider",
-        "model": "demo-gpt-4o-mini",
+        "provider": PROVIDER_NAME,
+        "model": MODEL_NAME,
         "finish_reason": provider.finish_reason,
         "truncated": provider.truncated,
         "input_tokens": provider.input_tokens,
@@ -141,22 +176,41 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
     active_streams[stream_id] = time.time()
 
     async def events():
+        stream_started = time.perf_counter()
+        outcome = "cancelled"
+        genai_telemetry.stream_active.add(1)
         try:
             yield f"event: connected\ndata: {json.dumps({'stream_id': stream_id})}\n\n"
             turn = await build_turn(request)
             words = turn["answer"].split()
             for index, word in enumerate(words):
                 await asyncio.sleep(0.03)
+                if index == 0:
+                    genai_telemetry.time_to_first_chunk.record(
+                        time.perf_counter() - stream_started,
+                        {
+                            "gen_ai.operation.name": "chat",
+                            "gen_ai.provider.name": PROVIDER_NAME,
+                            "gen_ai.request.model": MODEL_NAME,
+                        },
+                    )
                 yield f"event: token\ndata: {json.dumps({'index': index, 'text': word})}\n\n"
             yield f"event: done\ndata: {json.dumps(turn)}\n\n"
+            outcome = "completed"
         except asyncio.CancelledError:
             logger.info("stream detached", extra={"stream_id": stream_id})
             raise
         except Exception as exc:
+            outcome = "error"
             logger.exception("stream failed", extra={"stream_id": stream_id, "error": type(exc).__name__})
             yield f"event: error\ndata: {json.dumps({'error': type(exc).__name__})}\n\n"
         finally:
             active_streams.pop(stream_id, None)
+            genai_telemetry.stream_active.add(-1)
+            genai_telemetry.stream_duration.record(
+                time.perf_counter() - stream_started, {"assistant.stream.outcome": outcome}
+            )
+            trace.get_current_span().set_attribute("assistant.stream.outcome", outcome)
 
     return StreamingResponse(events(), media_type="text/event-stream")
 
@@ -182,11 +236,20 @@ async def export_feedback() -> dict[str, Any]:
     await asyncio.sleep(random.uniform(0.03, 0.12))
     if random.random() < 0.08:
         logger.error("feedback export destination failed")
+        genai_telemetry.feedback_export_duration.record(
+            time.perf_counter() - started,
+            {"assistant.feedback.export.outcome": "failure", "assistant.feedback.destination": FEEDBACK_DESTINATION},
+        )
         raise HTTPException(status_code=502, detail="feedback destination failed")
     exported = len(feedback_queue)
     feedback_queue.clear()
+    export_attributes = {"assistant.feedback.destination": FEEDBACK_DESTINATION}
+    genai_telemetry.feedback_export_records.add(exported, export_attributes)
+    genai_telemetry.feedback_export_duration.record(
+        time.perf_counter() - started, {**export_attributes, "assistant.feedback.export.outcome": "success"}
+    )
     return {
         "records_exported": exported,
-        "destination": "demo-warehouse",
+        "destination": FEEDBACK_DESTINATION,
         "duration_ms": round((time.perf_counter() - started) * 1000, 2),
     }
