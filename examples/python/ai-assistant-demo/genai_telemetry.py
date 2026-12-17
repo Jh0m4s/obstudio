@@ -14,7 +14,7 @@ meter = metrics.get_meter("ai_assistant_demo.genai")
 
 CONTENT_LIMIT_CHARS = 1024
 _DURATION_BUCKETS = [0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56, 5.12, 10.24, 20.48, 40.96, 81.92]
-_TOKEN_BUCKETS = [1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576, 4194304, 16777216, 67108864]
+_INFERENCE_BUCKETS = [0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60]
 _REDACTIONS = [
     (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+"), "Bearer [REDACTED]"),
     (re.compile(r"\b(?:sk|pk|api|key|tok)[-_][A-Za-z0-9_-]{8,}\b"), "[REDACTED_KEY]"),
@@ -29,17 +29,27 @@ operation_duration = meter.create_histogram(
     description="GenAI operation duration.",
     explicit_bucket_boundaries_advisory=_DURATION_BUCKETS,
 )
-token_usage = meter.create_histogram(
-    "gen_ai.client.token.usage",
+inference_duration = meter.create_histogram(
+    "gen_ai.client.inference.duration",
+    unit="s",
+    description="GenAI client inference operation duration.",
+    explicit_bucket_boundaries_advisory=_INFERENCE_BUCKETS,
+)
+input_tokens = meter.create_counter(
+    "gen_ai.client.inference.usage.input_tokens",
     unit="{token}",
-    description="Number of input and output tokens used.",
-    explicit_bucket_boundaries_advisory=_TOKEN_BUCKETS,
+    description="The number of input (prompt) tokens used.",
+)
+output_tokens = meter.create_counter(
+    "gen_ai.client.inference.usage.output_tokens",
+    unit="{token}",
+    description="The number of output (completion) tokens used.",
 )
 time_to_first_chunk = meter.create_histogram(
-    "gen_ai.client.operation.time_to_first_chunk",
+    "gen_ai.client.inference.time_to_first_chunk",
     unit="s",
     description="Time from stream start until the first answer chunk is sent.",
-    explicit_bucket_boundaries_advisory=_DURATION_BUCKETS,
+    explicit_bucket_boundaries_advisory=_INFERENCE_BUCKETS,
 )
 context_utilization = meter.create_histogram(
     "assistant.context.utilization",
@@ -247,7 +257,7 @@ def chat_span(provider: str, model: str, context_usage: Callable, context_limit:
                     _fail(span, metric_attributes, kind, exc)
                     raise
                 finally:
-                    operation_duration.record(time.perf_counter() - started, metric_attributes)
+                    inference_duration.record(time.perf_counter() - started, metric_attributes)
                 span.set_attributes(
                     {
                         "gen_ai.response.model": model,
@@ -258,9 +268,11 @@ def chat_span(provider: str, model: str, context_usage: Callable, context_limit:
                     }
                 )
                 _set_content(span, "gen_ai.output.messages", [_assistant_message(result.text, result.finish_reason)])
-                usage_attributes = {**metric_attributes, "gen_ai.response.model": model}
-                token_usage.record(result.input_tokens, {**usage_attributes, "gen_ai.token.type": "input"})
-                token_usage.record(result.output_tokens, {**usage_attributes, "gen_ai.token.type": "output"})
+                usage_attributes = {**metric_attributes, "gen_ai.response.model": model, "gen_ai.token.modality": "text"}
+                if result.input_tokens > 0:
+                    input_tokens.add(result.input_tokens, usage_attributes)
+                if result.output_tokens > 0:
+                    output_tokens.add(result.output_tokens, usage_attributes)
                 if result.truncated:
                     response_truncations.add(1, metric_attributes)
                 return result

@@ -133,9 +133,16 @@ def test_genai_metrics_are_low_cardinality(client, metric_reader):
     client.post("/v1/chat", json={"prompt": "metrics please", "session_id": "unique-session-123"})
     durations = _points(metric_reader, "gen_ai.client.operation.duration")
     operations = {point.attributes["gen_ai.operation.name"] for point in durations}
-    assert {"chat", "execute_tool", "invoke_workflow"} <= operations
-    token_types = {point.attributes["gen_ai.token.type"] for point in _points(metric_reader, "gen_ai.client.token.usage")}
-    assert token_types == {"input", "output"}
+    assert operations == {"execute_tool", "invoke_workflow"}
+    inference = _points(metric_reader, "gen_ai.client.inference.duration")
+    assert {point.attributes["gen_ai.operation.name"] for point in inference} == {"chat"}
+    assert all(point.attributes["gen_ai.provider.name"] for point in inference)
+    for name in ("gen_ai.client.inference.usage.input_tokens", "gen_ai.client.inference.usage.output_tokens"):
+        usage = _points(metric_reader, name)
+        assert usage and all(point.value > 0 for point in usage)
+        assert {point.attributes["gen_ai.token.modality"] for point in usage} == {"text"}
+        assert all("gen_ai.token.type" not in point.attributes for point in usage)
+    assert not _points(metric_reader, "gen_ai.client.token.usage")
     data = metric_reader.get_metrics_data()
     for resource_metrics in data.resource_metrics:
         for scope_metrics in resource_metrics.scope_metrics:
@@ -155,7 +162,7 @@ def test_stream_outcomes(client, spans, metric_reader, prompt, outcome):
     assert _sum(metric_reader, "assistant.stream.active") == 0
     assert _by_name(spans)["POST /v1/chat/stream"].attributes["assistant.stream.outcome"] == outcome
     if outcome == "completed":
-        assert _points(metric_reader, "gen_ai.client.operation.time_to_first_chunk")
+        assert _points(metric_reader, "gen_ai.client.inference.time_to_first_chunk")
 
 
 def test_stream_cancellation(metric_reader):
