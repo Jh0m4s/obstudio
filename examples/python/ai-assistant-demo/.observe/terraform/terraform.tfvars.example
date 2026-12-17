@@ -1,0 +1,4 @@
+realm                = "us1" # Splunk Observability Cloud realm (e.g. us1, eu0)
+api_token            = ""    # Splunk O11y API token (org-level, detector & dashboard write)
+service_name         = "ai-assistant-demo"
+notification_channel = ""    # e.g. "Email,team@example.com" or PagerDuty routing key
